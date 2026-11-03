@@ -1927,6 +1927,8 @@ use_raiden_ffi: null
 vllm_load_format: "dummy"
 # Dtype the rollout's routed-MoE expert weights are quantized to during weight sync ("bf16" = off, "fp8", "fp4")
 rollout_moe_dtype: "bf16"
+# rollout_backend=vllm_torch: prefix for published vLLM parameter names (e.g. "language_model.")
+vllm_torch_param_prefix: ""
 # Legacy alias of rollout_moe_dtype: "fp8"
 rollout_fp8_moe: false
 
