@@ -216,6 +216,52 @@ def quantize_weight_per_channel(
   return q_w, scale.reshape(scale_shape)
 
 
+@functools.partial(jax.jit, static_argnames=("scale_shape", "weight_dtype", "scale_dtype"))
+def _quantize_weight_for_scale(w, scale_shape, weight_dtype, scale_dtype):
+  """Jitted body of `quantize_weight_for_scale` (static shapes and dtypes)."""
+  if len(scale_shape) > w.ndim:
+    raise ValueError(f"Scale shape {scale_shape} has a higher rank than weight shape {w.shape}.")
+  num_missing = w.ndim - len(scale_shape)
+  if num_missing and w.ndim >= 3 and w.shape[: len(scale_shape)] == scale_shape:
+    expanded = scale_shape + (1,) * num_missing  # Leading-dimension (e.g. per-expert) scale.
+  else:
+    expanded = (1,) * num_missing + scale_shape  # Per-tensor, block-wise or trailing per-channel scale.
+  if any(s <= 0 or d % s for d, s in zip(w.shape, expanded)):
+    raise ValueError(f"Weight shape {w.shape} is not divisible by scale shape {scale_shape}.")
+  qmax = float(jnp.finfo(weight_dtype).max)
+  # Same FP8 arithmetic as `quantize_weight_per_channel` (absmax in w's own dtype, 1e-12 floor, float32 scale), so a
+  # per-channel scale here is bit-identical to the trainer's FP8 (fake) quantization.
+  blocks = w.reshape(tuple(n for d, s in zip(w.shape, expanded) for n in (s, d // s)))
+  amax = jnp.max(jnp.abs(blocks), axis=tuple(range(1, 2 * w.ndim, 2)), keepdims=True)
+  scale = jnp.maximum(amax / qmax, 1e-12).astype(jnp.float32)
+  q_w = jnp.clip(blocks / scale, -qmax, qmax).astype(weight_dtype).reshape(w.shape)
+  return q_w, scale.astype(scale_dtype).reshape(scale_shape)
+
+
+def quantize_weight_for_scale(
+    w: Any,
+    scale_shape: Sequence[int],
+    weight_dtype: DType = jnp.float8_e4m3fn,
+    scale_dtype: DType = jnp.float32,
+) -> Tuple[Any, Any]:
+  """Absmax-quantizes `w` to `weight_dtype` with a scale of exactly `scale_shape`: the inverse of `dequantize_weight`.
+
+  Covers the scale layouts `dequantize_weight` broadcasts: per-tensor `()`, block-wise or per-channel scales of
+  `w`'s rank (e.g. a `DenseGeneral` `weight_block_size` grid or a `(E, 1, N)` MoE scale), leading-dimension
+  (per-expert `(E,)`) and trailing (`(N,)`) scales. Uses `quantize_weight_per_channel`'s FP8 arithmetic (scale
+  floored at 1e-12), so `(1, N)` on an `(K, N)` weight matches it bit for bit. Accepts a jax.ShapeDtypeStruct for
+  shape inference.
+
+  Returns:
+    (quantized weight in `weight_dtype`, scale in `scale_dtype`).
+  """
+  scale_shape = tuple(int(d) for d in scale_shape)
+  weight_dtype, scale_dtype = jnp.dtype(weight_dtype), jnp.dtype(scale_dtype)
+  if isinstance(w, jax.ShapeDtypeStruct):
+    return jax.ShapeDtypeStruct(w.shape, weight_dtype), jax.ShapeDtypeStruct(scale_shape, scale_dtype)
+  return _quantize_weight_for_scale(w, scale_shape, weight_dtype, scale_dtype)
+
+
 def fake_quantize_weight_per_channel(
     w: Array,
     channel_axis: int = 2,
