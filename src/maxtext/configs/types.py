@@ -658,6 +658,14 @@ class Quantization(BaseModel):
       "absmax",
       description="Quantization calibration method used for activations.",
   )
+  fp8_dense_per_channel: bool = Field(
+      False,
+      description=(
+          "quantization=serve_fp8_weight only: serve FP8 DenseGeneral layers with per-output-channel scales. "
+          "Layers without weight_block_size get per-channel scales, and the vLLM adapter requantizes block-wise "
+          "FP8 checkpoint weights to per-channel after loading, which avoids sub-channel tiling in the FP8 matmul."
+      ),
+  )
   bwd_quantization_calibration_method: str = Field(
       "absmax",
       description="Quantization calibration method used for gradients.",
