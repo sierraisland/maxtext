@@ -80,12 +80,14 @@ vllm-torchtpu's ``quantize_to_native_fp4_kmajor`` bit for bit (see
 from __future__ import annotations
 
 import logging
+import os
 import math
 import re
 from typing import Any, Callable
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jax.sharding import NamedSharding, PartitionSpec as P
 
@@ -394,6 +396,70 @@ class Qwen35VllmTorchLayout:
   def _is_attention_slot(self, slot_params: dict[str, jax.Array]) -> bool:
     return any(k.startswith("attention.attention.") for k in slot_params)
 
+  @staticmethod
+  def _digest_line(arr: Any) -> tuple[float, float, list[float], list[float]]:
+    """(L1, P, per-expert L1[:4], per-expert P[:4]) with P = sum_i ((i % 65521) + 1) * v[i] over the row-major
+    global flattening (per expert: over that expert's own flattening, so expert 0 matches the global prefix)."""
+    host = np.asarray(jax.device_get(arr))  # native dtype (1 byte per fp4 value), converted one expert at a time
+    host = host.reshape(host.shape[0], -1)
+    m = host.shape[1]
+    w = (np.arange(m, dtype=np.int64) % 65521 + 1).astype(np.float64)
+    l1, pos_e, p_global = [], [], 0.0
+    for e in range(host.shape[0]):
+      v = host[e].astype(np.float32).astype(np.float64)
+      l1.append(float(np.abs(v).sum()))
+      pos_e.append(float((v * w).sum()))
+      p_global += float((v * ((np.arange(m, dtype=np.int64) + e * m) % 65521 + 1)).sum())
+    return float(sum(l1)), p_global, l1[:4], pos_e[:4]
+
+  def _log_digests(self, out: dict[str, jax.Array], groups: dict) -> None:
+    """Debug (MAXTEXT_VLLM_TORCH_DIGEST=1): position-sensitive digests of the routed experts of the first/last layer.
+
+    For each leaf, logs per expert: the L1 of its values and a position-weighted sum
+    sum_i v[i] * ((i % 65521) + 1) over the expert's row-major [K, N] values, both in float64 on the host
+    (fp4 leaves use their logical e2m1 values). Unlike the Raiden L1 checksums these change when values move.
+    """
+    self._digest_round = getattr(self, "_digest_round", -1) + 1
+    # Quantizer inputs: bf16 casts of the trainer's routed-expert params for layer 0 (local slot 0 or layer_0 /
+    # layers_0) and the last layer, with their shardings.
+    last = self.num_layers - 1
+    for (kind, index, _), params in sorted(groups.items()):
+      for name in ("mlp.routed_experts.wi_0", "mlp.routed_experts.wi_1", "mlp.routed_experts.wi", "mlp.routed_experts.wo"):
+        if name not in params:
+          continue
+        x = params[name]
+        picks = []
+        if kind == "layer" and index in (0, last):
+          picks = [(index, x)]
+        elif kind == "local" and self.scan_layers:
+          picks = [(0, self._unscan(self._unscan(x, 0), 0))]
+        elif kind == "slot" and self.scan_layers:
+          r = self.num_layers // self.cycle - 1
+          if index == 0:
+            picks.append((0, self._unscan(x, 0)))
+          if index == self.cycle - 1:
+            picks.append((r * self.cycle + index, self._unscan(x, r)))
+        for layer, sl in picks:
+          l1, pos, el1, epos = self._digest_line(sl.astype(jnp.bfloat16))
+          logger.warning(
+              "VLLM_TORCH_DIGEST round=%d input layer=%d %s/%s dtype=%s shape=%s sharding=%s bf16_l1=%.6f bf16_pos=%.6f "
+              "experts_l1[:4]=%s experts_pos[:4]=%s",
+              self._digest_round, layer, kind, name, x.dtype, tuple(x.shape), getattr(x, "sharding", None),
+              l1, pos, el1, epos,
+          )
+    for layer in sorted({0, self.num_layers - 1}):
+      for name in ("w13_weight", "w13_weight_scale_inv", "w2_weight", "w2_weight_scale_inv"):
+        key = f"model.layers.{layer}.{_ROUTED_EXPERTS}{name}"
+        if key not in out:
+          continue
+        l1, pos, el1, epos = self._digest_line(out[key])
+        logger.warning(
+            "VLLM_TORCH_DIGEST round=%d output %s dtype=%s shape=%s sharding=%s total_l1=%.6f total_pos=%.6f "
+            "experts_l1[:4]=%s experts_pos[:4]=%s",
+            self._digest_round, key, out[key].dtype, tuple(out[key].shape), out[key].sharding,
+            l1, pos, el1, epos,
+        )
+
   def convert(self, state: Any) -> dict:
     """Returns a nested dict {model: {layers: {"<l>": {...}}}, lm_head: ...} of jax arrays."""
     flat = _strip_base(flatten_dict(_pure_dict(state)))
@@ -464,6 +530,11 @@ class Qwen35VllmTorchLayout:
           for k, v in res.items():
             out[f"model.layers.{layer}." + k] = v
 
+    if os.environ.get("MAXTEXT_VLLM_TORCH_BLOCK", "1") != "0":
+      # Finish reading the trainer params before handing back: the next train step may donate them.
+      jax.block_until_ready(out)
+    if os.environ.get("MAXTEXT_VLLM_TORCH_DIGEST"):
+      self._log_digests(out, groups)
     total = sum(v.size * v.dtype.itemsize for v in out.values())
     logger.info("qwen3_5 -> vllm_torch layout: %d tensors, %.1f GiB, sampler tp=%d", len(out), total / 2**30, self.tp)
     return unflatten_dict({tuple((self.name_prefix + k).split(".")): v for k, v in out.items()})
