@@ -79,6 +79,8 @@ vllm-torchtpu's ``quantize_to_native_fp4_kmajor`` bit for bit (see
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import math
@@ -105,6 +107,38 @@ _FP4_MOE_ALIGN = 128
 
 def _round_up(x: int, m: int) -> int:
   return (x + m - 1) // m * m
+
+
+def _to_host(arr: Any) -> np.ndarray:
+  """Host copy of `arr` in its own dtype; gathers across processes (multi-controller) when not fully addressable.
+
+  Every process must call this for a non-fully-addressable array (it is a collective).
+  """
+  if isinstance(arr, jax.Array) and not arr.is_fully_addressable:
+    from jax.experimental import multihost_utils  # pylint: disable=import-outside-toplevel
+
+    return np.asarray(multihost_utils.process_allgather(arr, tiled=True))
+  return np.asarray(jax.device_get(arr))
+
+
+def _save_npy(path: str, host: np.ndarray) -> dict[str, Any]:
+  """Saves `host` as .npy (bf16 as uint16 bits, fp4 as uint8 e2m1 codes) and returns its manifest entry."""
+  dtype = str(host.dtype)
+  if dtype == "bfloat16":
+    raw, view = host.view(np.uint16), "uint16 bits of bfloat16"
+  elif dtype == "float4_e2m1fn":
+    raw, view = host.view(np.uint8) & 0xF, "uint8 e2m1 codes (one per element, logical [.., K, N])"
+  else:
+    raw, view = host, dtype
+  raw = np.ascontiguousarray(raw)
+  np.save(path, raw)
+  return {
+      "file": os.path.basename(path),
+      "dtype": dtype,
+      "stored_as": view,
+      "shape": list(host.shape),
+      "sha256_of_stored": hashlib.sha256(raw.tobytes()).hexdigest(),
+  }
 
 
 def quantize_fp4_kmajor(w: jax.Array, block_size: int | None) -> tuple[jax.Array, jax.Array]:
@@ -400,7 +434,7 @@ class Qwen35VllmTorchLayout:
   def _digest_line(arr: Any) -> tuple[float, float, list[float], list[float]]:
     """(L1, P, per-expert L1[:4], per-expert P[:4]) with P = sum_i ((i % 65521) + 1) * v[i] over the row-major
     global flattening (per expert: over that expert's own flattening, so expert 0 matches the global prefix)."""
-    host = np.asarray(jax.device_get(arr))  # native dtype (1 byte per fp4 value), converted one expert at a time
+    host = _to_host(arr)  # native dtype (1 byte per fp4 value), converted one expert at a time
     host = host.reshape(host.shape[0], -1)
     m = host.shape[1]
     w = (np.arange(m, dtype=np.int64) % 65521 + 1).astype(np.float64)
@@ -419,12 +453,13 @@ class Qwen35VllmTorchLayout:
     sum_i v[i] * ((i % 65521) + 1) over the expert's row-major [K, N] values, both in float64 on the host
     (fp4 leaves use their logical e2m1 values). Unlike the Raiden L1 checksums these change when values move.
     """
-    self._digest_round = getattr(self, "_digest_round", -1) + 1
+    self._digest_round = self._round
     # Quantizer inputs: bf16 casts of the trainer's routed-expert params for layer 0 (local slot 0 or layer_0 /
     # layers_0) and the last layer, with their shardings.
     last = self.num_layers - 1
     for (kind, index, _), params in sorted(groups.items()):
-      for name in ("mlp.routed_experts.wi_0", "mlp.routed_experts.wi_1", "mlp.routed_experts.wi", "mlp.routed_experts.wo"):
+      for short in ("wi_0", "wi_1", "wi", "wo"):
+        name = "mlp.routed_experts." + short
         if name not in params:
           continue
         x = params[name]
@@ -459,6 +494,94 @@ class Qwen35VllmTorchLayout:
             self._digest_round, key, out[key].dtype, tuple(out[key].shape), out[key].sharding,
             l1, pos, el1, epos,
         )
+
+  def _dump(self, out: dict[str, jax.Array], top: dict[str, jax.Array], groups: dict) -> None:
+    """Debug (MAXTEXT_VLLM_TORCH_DUMP_ROUND=N): dumps trainer params and emitted tensors of round N.
+
+    Writes to $MAXTEXT_VLLM_TORCH_DUMP_DIR (default /workspace/sq_vllm_torch_dump)/round<N>/ on process 0:
+    `trainer/<maxtext param path>[.layer<L>].npy` -- the trainer's live params (its own dtype) sliced to layer
+    L for layers 0 and the last; `emitted/<rollout name>.npy` -- what the emitter publishes for the same layers
+    (fp4 codes, scales, bf16); and `manifest.json` (names, dtypes, shapes, sha256, sharding).
+    """
+    base = os.environ.get("MAXTEXT_VLLM_TORCH_DUMP_DIR", "/workspace/sq_vllm_torch_dump")
+    root = os.path.join(base, f"round{self._round}")
+    is_writer = jax.process_index() == 0
+    if is_writer:
+      os.makedirs(os.path.join(root, "trainer"), exist_ok=True)
+      os.makedirs(os.path.join(root, "emitted"), exist_ok=True)
+    last = self.num_layers - 1
+    manifest: dict[str, Any] = {
+        "round": self._round,
+        "sampler_tp": self.tp,
+        "rollout_moe_dtype": "fp4" if self.moe_fp4 else "bf16",
+        "moe_weight_block_size": self.moe_block_size,
+        "name_prefix": self.name_prefix,
+        "layers": [0, last],
+        "trainer": {},
+        "emitted": {},
+    }
+
+    def save(kind: str, name: str, arr: Any) -> None:
+      host = _to_host(arr)  # collective on multi-controller: all processes run it
+      if is_writer:
+        entry = _save_npy(os.path.join(root, kind, name.replace("/", "_") + ".npy"), host)
+        entry["sharding"] = str(getattr(arr, "sharding", None))
+        manifest[kind][name] = entry
+
+    # (a) Trainer params, as trained (not cast), for the dumped layers.
+    for name in ("decoder.decoder_norm.scale",):
+      if name in top:
+        save("trainer", name, top[name])
+    wanted = (
+        "mlp.routed_experts.wi_0",
+        "mlp.routed_experts.wi_1",
+        "mlp.routed_experts.wi",
+        "mlp.routed_experts.wo",
+        "mlp.routed_experts.gate.kernel",
+        "input_layernorm.scale",
+        "attention.out_proj.kernel",
+        "attention.attention.out.kernel",
+    )
+    for (kind, index, _), params in sorted(groups.items()):
+      for name in wanted:
+        if name not in params:
+          continue
+        x = params[name]
+        picks = []
+        if kind == "layer" and index in (0, last):
+          picks = [(index, x)]
+        elif kind == "local" and self.scan_layers:
+          picks = [(0, self._unscan(self._unscan(x, 0), 0))]
+        elif kind == "slot" and self.scan_layers:
+          r = self.num_layers // self.cycle - 1
+          if index == 0:
+            picks.append((0, self._unscan(x, 0)))
+          if index == self.cycle - 1:
+            picks.append((r * self.cycle + index, self._unscan(x, r)))
+        for layer, sl in picks:
+          save("trainer", f"{kind}.{name}.layer{layer}", sl)
+    # (b) Emitted tensors, in rollout naming, for the same layers.
+    emitted_names = ["model.norm.weight"]
+    for layer in (0, last):
+      p = f"model.layers.{layer}."
+      emitted_names += [
+          p + _ROUTED_EXPERTS + n for n in ("w13_weight", "w13_weight_scale_inv", "w2_weight", "w2_weight_scale_inv")
+      ]
+      emitted_names += [p + "mlp.gate.weight", p + "input_layernorm.weight"]
+      emitted_names += [p + "linear_attn.out_proj.weight", p + "self_attn.o_proj.weight"]
+    for name in emitted_names:
+      if name in out:
+        save("emitted", self.name_prefix + name, out[name])
+    if is_writer:
+      with open(os.path.join(root, "manifest.json"), "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=1)
+      logger.warning(
+          "VLLM_TORCH_DUMP round=%d wrote %d trainer + %d emitted tensors to %s",
+          self._round,
+          len(manifest["trainer"]),
+          len(manifest["emitted"]),
+          root,
+      )
 
   def convert(self, state: Any) -> dict:
     """Returns a nested dict {model: {layers: {"<l>": {...}}}, lm_head: ...} of jax arrays."""
@@ -533,8 +656,12 @@ class Qwen35VllmTorchLayout:
     if os.environ.get("MAXTEXT_VLLM_TORCH_BLOCK", "1") != "0":
       # Finish reading the trainer params before handing back: the next train step may donate them.
       jax.block_until_ready(out)
+    self._round = getattr(self, "_round", -1) + 1
     if os.environ.get("MAXTEXT_VLLM_TORCH_DIGEST"):
       self._log_digests(out, groups)
+    dump_round = os.environ.get("MAXTEXT_VLLM_TORCH_DUMP_ROUND")
+    if dump_round is not None and int(dump_round) == self._round:
+      self._dump(out, top, groups)
     total = sum(v.size * v.dtype.itemsize for v in out.values())
     logger.info("qwen3_5 -> vllm_torch layout: %d tensors, %.1f GiB, sampler tp=%d", len(out), total / 2**30, self.tp)
     return unflatten_dict({tuple((self.name_prefix + k).split(".")): v for k, v in out.items()})

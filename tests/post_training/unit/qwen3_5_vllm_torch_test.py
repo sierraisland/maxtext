@@ -228,6 +228,32 @@ class Qwen35VllmTorchLayoutTest(unittest.TestCase):
     self.assertTrue(all(k.startswith("language_model.") for k in out))
     self.assertIn("language_model.model.layers.0.mlp.experts.routed_experts.w13_weight_scale_inv", out)
 
+  def test_debug_dump_and_digest(self):
+    """MAXTEXT_VLLM_TORCH_DUMP_ROUND / _DIGEST write a manifest and emitted tensors equal to convert()'s."""
+    import json  # pylint: disable=import-outside-toplevel
+    import os  # pylint: disable=import-outside-toplevel
+    import tempfile  # pylint: disable=import-outside-toplevel
+    from unittest import mock  # pylint: disable=import-outside-toplevel
+
+    cfg = self._make_config(rollout_moe_dtype="fp4")
+    layout = qwen3_5_vllm_torch.Qwen35VllmTorchLayout(cfg, self.mesh, 1)
+    with tempfile.TemporaryDirectory() as d, mock.patch.dict(
+        os.environ,
+        {"MAXTEXT_VLLM_TORCH_DUMP_ROUND": "1", "MAXTEXT_VLLM_TORCH_DUMP_DIR": d, "MAXTEXT_VLLM_TORCH_DIGEST": "1"},
+    ):
+      layout.convert(self.state)  # round 0: no dump
+      self.assertFalse(os.path.exists(os.path.join(d, "round0")))
+      out = {".".join(k): v for k, v in flatten_dict(layout.convert(self.state)).items()}
+      with open(os.path.join(d, "round1", "manifest.json"), encoding="utf-8") as fh:
+        manifest = json.load(fh)
+      name = "model.layers.0.mlp.experts.routed_experts.w13_weight"
+      entry = manifest["emitted"][name]
+      codes = np.load(os.path.join(d, "round1", "emitted", entry["file"]))
+      np.testing.assert_array_equal(codes, _codes(out[name]))
+      self.assertEqual(entry["dtype"], "float4_e2m1fn")
+      self.assertTrue(any(k.endswith("mlp.routed_experts.wi_0.layer0") for k in manifest["trainer"]))
+      self.assertTrue(any(k.endswith("layer3") for k in manifest["trainer"]))
+
   def test_rejects_fp8_rollout(self):
     with self.assertRaisesRegex(NotImplementedError, "fp8"):
       qwen3_5_vllm_torch.Qwen35VllmTorchLayout(self._make_config(rollout_moe_dtype="fp8"), self.mesh, 1)
