@@ -318,8 +318,10 @@ class Qwen35VllmTorchLayout:
     I = self.moe_mlp_dim
     i_al = _round_up(I, _FP4_MOE_ALIGN)
     # Quantize from bf16, the precision the sampler's on-load requant and the trainer's
-    # fake quantization both start from.
-    wi, wo = self._bf16(wi), self._bf16(wo)
+    # fake quantization both start from. The barrier keeps XLA from folding the
+    # f32 -> bf16 -> f32 round trip in quantize_fp4_kmajor, which would quantize the
+    # raw f32 trainer weights instead of their bf16 values.
+    wi, wo = jax.lax.optimization_barrier((self._bf16(wi), self._bf16(wo)))
     if i_al != I:
       zeros = jnp.zeros(wi.shape[:-1] + (i_al - I,), wi.dtype)
       wi = jnp.concatenate([wi[..., :I], zeros, wi[..., I:], zeros], axis=-1)
