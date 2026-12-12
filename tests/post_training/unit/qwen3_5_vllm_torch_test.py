@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for the qwen3_5 -> vllm_torch (vllm-torchtpu) weight layout, bf16 and FP4 routed experts."""
+"""Tests for the qwen3_5 -> vllm_torch (vllm-torchtpu) weight layout, bf16, FP8 and FP4 routed experts."""
 
 import sys
 import unittest
@@ -53,6 +53,24 @@ def _vllm_torchtpu_quantize_to_native_fp4_kmajor(w, block):
   quantized = jnp.clip(blocked * scale_inv, -fp4_max, fp4_max).astype(jnp.float4_e2m1fn)
   quantized = quantized.reshape(*w.shape[:-2], size_k, w.shape[-1])
   return quantized, scale.astype(jnp.float32)
+
+
+def _vllm_torchtpu_quantize_tensor_fp8(w_nk, block):
+  """vllm_torchtpu.layers.core.quantization.quantize_tensor(float8_e4m3fn, axis=-1) on vLLM's [E, N, K]
+  float32 layout, then `_quantize_and_format_single_moe_weight`'s transposes: returns K-major
+  ([E, K, N] float8_e4m3fn, [E, K // B, 1, N] float32)."""
+  w_nk = jnp.asarray(w_nk, jnp.float32)
+  size_k = w_nk.shape[-1]
+  block = size_k if block is None else block
+  blocked = w_nk.reshape(*w_nk.shape[:-1], size_k // block, block)
+  fp8_max = float(jnp.finfo(jnp.float8_e4m3fn).max)
+  abs_max = jnp.max(jnp.abs(blocked), axis=-1, keepdims=True)
+  scale = abs_max * jnp.float32(1.0 / fp8_max)
+  scale_inv = jnp.where(scale == 0, jnp.zeros_like(scale), 1.0 / scale)
+  q = jnp.clip(blocked * scale_inv, -fp8_max, fp8_max).reshape(w_nk.shape).astype(jnp.float8_e4m3fn)
+  q = jnp.swapaxes(q, 1, 2)  # [E, K, N]
+  s = jnp.swapaxes(scale[..., 0], 1, 2).astype(jnp.float32)[:, :, None, :]  # [E, K // B, 1, N]
+  return q, s
 
 
 def _vllm_torchtpu_pad_w13_w2(w13_nk, w2_nk):
@@ -254,9 +272,62 @@ class Qwen35VllmTorchLayoutTest(unittest.TestCase):
       self.assertTrue(any(k.endswith("mlp.routed_experts.wi_0.layer0") for k in manifest["trainer"]))
       self.assertTrue(any(k.endswith("layer3") for k in manifest["trainer"]))
 
-  def test_rejects_fp8_rollout(self):
-    with self.assertRaisesRegex(NotImplementedError, "fp8"):
-      qwen3_5_vllm_torch.Qwen35VllmTorchLayout(self._make_config(rollout_moe_dtype="fp8"), self.mesh, 1)
+  def test_fp8_expert_names_shapes_dtypes_and_matches_vllm_torchtpu_requant_bytes(self):
+    """rollout_moe_dtype=fp8: FP4's names/shapes/padding with float8_e4m3fn values, bit-identical to the
+    rollout's own on-load requant (`quantize_tensor` on vLLM's [E, N, K], then transposed to K-major).
+    Per-channel only: the config rejects rollout_moe_dtype=fp8 with moe_weight_block_size (K-block FP8 is
+    covered by QuantizeFp8KmajorTest)."""
+    for block, (kb13, kb2) in ((None, (1, 1)),):
+      with self.subTest(moe_weight_block_size=block):
+        out = self._convert(self._make_config(rollout_moe_dtype="fp8", moe_weight_block_size=block))
+        for layer in range(NUM_LAYERS):
+          p = f"model.layers.{layer}.mlp.experts.routed_experts."
+          self.assertEqual(out[p + "w13_weight"].shape, (NUM_EXPERTS, EMB, 2 * MOE_DIM_ALIGNED))
+          self.assertEqual(out[p + "w13_weight"].dtype, jnp.float8_e4m3fn)
+          self.assertEqual(out[p + "w13_weight_scale_inv"].shape, (NUM_EXPERTS, kb13, 1, 2 * MOE_DIM_ALIGNED))
+          self.assertEqual(out[p + "w2_weight"].shape, (NUM_EXPERTS, MOE_DIM_ALIGNED, EMB))
+          self.assertEqual(out[p + "w2_weight"].dtype, jnp.float8_e4m3fn)
+          self.assertEqual(out[p + "w2_weight_scale_inv"].shape, (NUM_EXPERTS, kb2, 1, EMB))
+          w13, w2 = self._expert_source(layer)  # bf16 values, MaxText K-major [E, H, 2I] / [E, I, H]
+          w13_nk, w2_nk = _vllm_torchtpu_pad_w13_w2(
+              np.asarray(w13, np.float32).transpose(0, 2, 1), np.asarray(w2, np.float32).transpose(0, 2, 1)
+          )
+          for name, w_nk in (("w13", w13_nk), ("w2", w2_nk)):
+            ref_q, ref_s = _vllm_torchtpu_quantize_tensor_fp8(w_nk, block)
+            np.testing.assert_array_equal(
+                np.asarray(out[p + name + "_weight"]).view(np.uint8), np.asarray(ref_q).view(np.uint8), err_msg=name
+            )
+            np.testing.assert_array_equal(
+                np.asarray(out[p + name + "_weight_scale_inv"]).view(np.uint32),
+                np.asarray(ref_s).view(np.uint32),
+                err_msg=name,
+            )
+        expert_keys = {k for k in out if ".mlp.experts.routed_experts." in k}
+        for k in set(out) - expert_keys:
+          np.testing.assert_array_equal(np.asarray(out[k]), np.asarray(self.bf16_out[k]), err_msg=k)
+
+
+class QuantizeFp8KmajorTest(unittest.TestCase):
+  """quantize_fp8_kmajor is bit-identical to vllm-torchtpu's quantize_tensor, including zero blocks."""
+
+  def test_matches_reference_bitwise(self):
+    rng = np.random.default_rng(0)
+    w = rng.standard_normal((3, 256, 96)).astype(np.float32)
+    w[0, :, 5] = 0.0
+    w[1, :128, 7] = 0.0
+    w = jnp.asarray(w).astype(jnp.bfloat16)
+    for block in (None, 64, 128):
+      with self.subTest(block=block):
+        q, s = jax.jit(qwen3_5_vllm_torch.quantize_fp8_kmajor, static_argnums=1)(w, block)
+        w_nk = np.asarray(w, np.float32).transpose(0, 2, 1)
+        rq, rs = _vllm_torchtpu_quantize_tensor_fp8(w_nk, block)
+        np.testing.assert_array_equal(np.asarray(q).view(np.uint8), np.asarray(rq).view(np.uint8))
+        np.testing.assert_array_equal(np.asarray(s).view(np.uint32), np.asarray(rs).view(np.uint32))
+        self.assertEqual(float(np.asarray(s)[0, 0, 0, 5]), 0.0)
+
+  def test_rejects_indivisible_block(self):
+    with self.assertRaisesRegex(ValueError, "not divisible"):
+      qwen3_5_vllm_torch.quantize_fp8_kmajor(jnp.zeros((1, 96, 8)), 64)
 
 
 class QuantizeFp4KmajorTest(unittest.TestCase):

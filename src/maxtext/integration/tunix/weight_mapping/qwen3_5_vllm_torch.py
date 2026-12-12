@@ -75,6 +75,14 @@ the whole K (per-channel scales) when unset. The quantizer mirrors
 vllm-torchtpu's ``quantize_to_native_fp4_kmajor`` bit for bit (see
 ``quantize_fp4_kmajor``). The 4-bit leaves are packed two per byte into a
 ``float8_e4m3fnuz`` carrier by Tunix's Raiden source, not here.
+
+With ``rollout_moe_dtype=fp8`` the routed experts use the same names, shapes and
+padding with ``float8_e4m3fn`` values, matching vllm-torchtpu's on-load FP8 MoE
+requantization of a BF16 checkpoint (``QUANTIZE_ON_LOAD_PREFIXES=experts``,
+``MOE_REQUANTIZE_WEIGHT_DTYPE=float8_e4m3fn``, the default):
+``_quantize_and_format_single_moe_weight`` -> ``quantize_tensor``. The quantizer
+mirrors ``quantize_tensor`` bit for bit (see ``quantize_fp8_kmajor``); FP8 leaves are
+sent as is (no packing).
 """
 
 from __future__ import annotations
@@ -128,6 +136,8 @@ def _save_npy(path: str, host: np.ndarray) -> dict[str, Any]:
     raw, view = host.view(np.uint16), "uint16 bits of bfloat16"
   elif dtype == "float4_e2m1fn":
     raw, view = host.view(np.uint8) & 0xF, "uint8 e2m1 codes (one per element, logical [.., K, N])"
+  elif dtype == "float8_e4m3fn":
+    raw, view = host.view(np.uint8), "uint8 bits of float8_e4m3fn (logical [.., K, N])"
   else:
     raw, view = host, dtype
   raw = np.ascontiguousarray(raw)
@@ -202,6 +212,39 @@ def _kv_heads_for_rank(num_kv_heads: int, tp: int, rank: int) -> list[int]:
   return [rank // rep]
 
 
+
+def quantize_fp8_kmajor(w: jax.Array, block_size: int | None) -> tuple[jax.Array, jax.Array]:
+  """K-major FP8 (E4M3) quantization, bit-identical to vllm-torchtpu's on-load requant.
+
+  Mirrors ``vllm_torchtpu.layers.core.quantization.quantize_tensor`` (float32 input,
+  ``quant_dtype=float8_e4m3fn``, ``use_ue8m0=False``) as called by
+  ``_quantize_and_format_single_moe_weight`` on vLLM's ``[E, N, K]`` layout with
+  ``axis=-1``: per K-block absmax scale ``absmax * float32(1 / 448)`` (a reciprocal
+  multiply, not a division), values multiplied by ``1 / scale`` (0 for an all-zero
+  block), clipped to +-448 and cast (round to nearest even).
+
+  Args:
+    w: ``[..., K, N]`` float weight (cast to float32 here).
+    block_size: K-block size, or None for one block over the whole K (per-channel).
+
+  Returns:
+    ``(float8_e4m3fn [..., K, N], float32 scale [..., K // block, 1, N])``.
+  """
+  size_k, size_n = w.shape[-2], w.shape[-1]
+  block = size_k if block_size is None else int(block_size)
+  if size_k % block:
+    raise ValueError(f"FP8 MoE contracting dim {size_k} is not divisible by moe_weight_block_size={block}.")
+  blocked = w.astype(jnp.float32).reshape(*w.shape[:-2], size_k // block, block, size_n)
+  fp8_max = float(jnp.finfo(jnp.float8_e4m3fn).max)
+  scale = jnp.max(jnp.abs(blocked), axis=-2, keepdims=True) * jnp.float32(1.0 / fp8_max)
+  scale_inv = jnp.where(scale == 0, 0.0, 1.0 / scale)
+  q = jnp.clip(blocked * scale_inv, -fp8_max, fp8_max).astype(jnp.float8_e4m3fn)
+  return q.reshape(w.shape), scale.astype(jnp.float32)
+
+
+_MOE_QUANTIZERS = {"fp4": quantize_fp4_kmajor, "fp8": quantize_fp8_kmajor}
+
+
 class Qwen35VllmTorchLayout:
   """Builds the vLLM-torch global tensors from a scanned MaxText qwen3_5 state."""
 
@@ -233,9 +276,13 @@ class Qwen35VllmTorchLayout:
       self._shard_axes.append(tuple(big))
       self._shard_axes.extend((a,) for a in big)
     self._jit_cache: dict[str, Callable] = {}
-    self.moe_fp4 = getattr(config, "rollout_moe_dtype", "bf16") == "fp4"
-    if getattr(config, "rollout_moe_dtype", "bf16") == "fp8":
-      raise NotImplementedError("rollout_backend=vllm_torch supports rollout_moe_dtype 'bf16' or 'fp4', not 'fp8'.")
+    moe_dtype = getattr(config, "rollout_moe_dtype", "bf16")
+    self.moe_dtype = str(getattr(moe_dtype, "value", moe_dtype) or "bf16")
+    if self.moe_dtype not in ("bf16", *_MOE_QUANTIZERS):
+      raise NotImplementedError(
+          f"rollout_backend=vllm_torch supports rollout_moe_dtype 'bf16', 'fp8' or 'fp4', not {self.moe_dtype!r}."
+      )
+    self.moe_fp4 = self.moe_dtype == "fp4"
     self.moe_block_size = getattr(config, "moe_weight_block_size", None)
     self.name_prefix = str(getattr(config, "vllm_torch_param_prefix", "") or "")
 
@@ -297,8 +344,8 @@ class Qwen35VllmTorchLayout:
     wo = p["mlp.routed_experts.wo"]
     if wo.shape[1] != I:
       wo = wo[:, :I, :]
-    if self.moe_fp4:
-      self._fp4_experts(wi, wo, n, out)
+    if self.moe_dtype in _MOE_QUANTIZERS:
+      self._quantized_experts(wi, wo, n, out)
     else:
       out[n + _ROUTED_EXPERTS + "w13_weight"] = self._bf16(wi)  # [E, H, 2I]
       out[n + _ROUTED_EXPERTS + "w2_weight"] = self._bf16(wo)  # [E, I, H]
@@ -313,21 +360,22 @@ class Qwen35VllmTorchLayout:
     out[n + "mlp.shared_expert_gate.weight"] = self._bf16(p["mlp.shared_expert_gate.kernel"].T)  # [1, H]
     del H
 
-  def _fp4_experts(self, wi: jax.Array, wo: jax.Array, n: str, out: dict[str, jax.Array]) -> None:
-    """Routed experts in vllm-torchtpu's FP4 requant layout (see the module docstring)."""
+  def _quantized_experts(self, wi: jax.Array, wo: jax.Array, n: str, out: dict[str, jax.Array]) -> None:
+    """Routed experts in vllm-torchtpu's FP4 / FP8 requant layout (see the module docstring)."""
+    quantize = _MOE_QUANTIZERS[self.moe_dtype]
     I = self.moe_mlp_dim
     i_al = _round_up(I, _FP4_MOE_ALIGN)
     # Quantize from bf16, the precision the sampler's on-load requant and the trainer's
     # fake quantization both start from. The barrier keeps XLA from folding the
-    # f32 -> bf16 -> f32 round trip in quantize_fp4_kmajor, which would quantize the
+    # f32 -> bf16 -> f32 round trip in the quantizer, which would quantize the
     # raw f32 trainer weights instead of their bf16 values.
     wi, wo = jax.lax.optimization_barrier((self._bf16(wi), self._bf16(wo)))
     if i_al != I:
       zeros = jnp.zeros(wi.shape[:-1] + (i_al - I,), wi.dtype)
       wi = jnp.concatenate([wi[..., :I], zeros, wi[..., I:], zeros], axis=-1)
       wo = jnp.concatenate([wo, jnp.zeros((wo.shape[0], i_al - I, wo.shape[2]), wo.dtype)], axis=1)
-    w13, w13_scale = quantize_fp4_kmajor(wi, self.moe_block_size)  # [E, H, 2*I_al], [E, H//B, 1, 2*I_al]
-    w2, w2_scale = quantize_fp4_kmajor(wo, self.moe_block_size)  # [E, I_al, H], [E, I_al//B, 1, H]
+    w13, w13_scale = quantize(wi, self.moe_block_size)  # [E, H, 2*I_al], [E, H//B, 1, 2*I_al]
+    w2, w2_scale = quantize(wo, self.moe_block_size)  # [E, I_al, H], [E, I_al//B, 1, H]
     out[n + _ROUTED_EXPERTS + "w13_weight"] = w13
     out[n + _ROUTED_EXPERTS + "w13_weight_scale_inv"] = w13_scale
     out[n + _ROUTED_EXPERTS + "w2_weight"] = w2
@@ -515,7 +563,7 @@ class Qwen35VllmTorchLayout:
     manifest: dict[str, Any] = {
         "round": self._round,
         "sampler_tp": self.tp,
-        "rollout_moe_dtype": "fp4" if self.moe_fp4 else "bf16",
+        "rollout_moe_dtype": self.moe_dtype,
         "moe_weight_block_size": self.moe_block_size,
         "name_prefix": self.name_prefix,
         "layers": [0, last],
