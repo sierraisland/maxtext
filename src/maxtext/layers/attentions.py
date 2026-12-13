@@ -126,6 +126,18 @@ class L2Norm(nnx.Module):
     return x * jax.lax.rsqrt(jnp.mean(x**2, axis=-1, keepdims=True) + self.eps)
 
 
+def fp8_kv_fake_quant(x: Array, dtype: DType) -> Array:
+  """Straight-through FP8 fake quantization of K or V for `fp8_kv_fake_quant` (train mode).
+
+  Matches a rollout FP8 KV cache with unit scales (k_scale = v_scale = 1.0, the vLLM default): `x` is cast to
+  `dtype`, clipped to the float8_e4m3fn range (+-448) and cast to FP8, with no scaling. The forward value is the
+  FP8 value in `x.dtype`; gradients pass through unchanged.
+  """
+  # The barrier keeps XLA from folding the dtype -> fp8 -> dtype converts into a no-op.
+  x_q = jax.lax.optimization_barrier(jnp.clip(x.astype(dtype), -448.0, 448.0).astype(jnp.float8_e4m3fn))
+  return jax.lax.stop_gradient(x_q.astype(x.dtype)) + (x - jax.lax.stop_gradient(x))
+
+
 class Attention(nnx.Module):
   """Attention Module.
 
@@ -1838,6 +1850,9 @@ class Attention(nnx.Module):
       cached_values = [None, None]
       if model_mode != MODEL_MODE_TRAIN:
         cached_values = self.update_kv_caches(key, value, decoder_segment_ids, model_mode, previous_chunk)
+      elif self.config.fp8_kv_fake_quant:
+        key = fp8_kv_fake_quant(key, self.dtype)
+        value = fp8_kv_fake_quant(value, self.dtype)
       out = self.attention_op(
           query,
           key,

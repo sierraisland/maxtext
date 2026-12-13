@@ -969,6 +969,86 @@ class FastNonMoeFp8DenseOptimizationsTest(unittest.TestCase):
     self.assertEqual(jaxpr_unshared.count("reduce_max"), 2)
     self.assertEqual(jaxpr_shared.count("reduce_max"), 1)
 
+  def test_fp8_dense_fake_quant_matches_native_fp8_forward_and_preserves_ste_gradients(self):
+    in_dim, out_dim = 128, 64
+    rng = np.random.default_rng(23)
+    w_bf16 = jnp.asarray((rng.normal(size=(in_dim, out_dim)).astype(np.float32) * 0.05).astype(ml_dtypes.bfloat16))
+    x = jnp.asarray((rng.normal(size=(4, in_dim)).astype(np.float32) * 0.05).astype(ml_dtypes.bfloat16))
+
+    fake_quant = quantizations.ServeFp8WeightQuantization(fake_quant=True)
+    layer_fq = linears.DenseGeneral(
+        in_features_shape=in_dim,
+        out_features_shape=out_dim,
+        weight_dtype=jnp.bfloat16,
+        dtype=jnp.bfloat16,
+        kernel_axes=("embed", "mlp"),
+        quant=fake_quant,
+        rngs=nnx.Rngs(0),
+    )
+    layer_fq.kernel.value = w_bf16
+
+    q_kernel, w_scale = quantizations.quantize_dense_weight_per_channel(w_bf16, contract_axis=0)
+    self.assertEqual(w_scale.shape, (1, out_dim))
+
+    def native_fp8(inp):
+      return quantizations.native_fp8_dot_general(inp, q_kernel, w_scale, None, (1,), (0,), compute_dtype=jnp.bfloat16)
+
+    out_fq = layer_fq(x)
+    np.testing.assert_array_equal(np.asarray(out_fq), np.asarray(native_fp8(x)))
+    # The custom VJP keeps the lowered forward pass at the FP8 GEMM only (no extra unquantized GEMM).
+    graphdef, state = nnx.split(layer_fq)
+    fq_hlo = jax.jit(lambda st, inp: nnx.merge(graphdef, st)(inp)).lower(state, x).as_text()
+    self.assertEqual(fq_hlo.count("dot_general"), jax.jit(native_fp8).lower(x).as_text().count("dot_general"))
+
+    # Straight-through gradients: the same as the unquantized dot_general with the cotangent of the FP8 output.
+    def loss_fn(model, inp):
+      y = model(inp)
+      return jnp.sum(y.astype(jnp.float32) ** 2)
+
+    grad_model, grad_x = nnx.grad(loss_fn, argnums=(0, 1))(layer_fq, x)
+    g = (2.0 * out_fq.astype(jnp.float32)).astype(jnp.bfloat16)
+    _, pullback = jax.vjp(lambda a, w: jax.lax.dot_general(a, w, (((1,), (0,)), ((), ()))), x, w_bf16)
+    expected_grad_x, expected_grad_w = pullback(g)
+    np.testing.assert_array_equal(np.asarray(grad_model.kernel[...]), np.asarray(expected_grad_w))
+    np.testing.assert_array_equal(np.asarray(grad_x), np.asarray(expected_grad_x))
+
+    # The same under jit: the custom VJP (non-differentiable static arguments) traces and compiles.
+    @nnx.jit
+    def jit_forward(model, inp):
+      return model(inp)
+
+    np.testing.assert_array_equal(np.asarray(jit_forward(layer_fq, x)), np.asarray(jax.jit(native_fp8)(x)))
+    jit_grad_model, jit_grad_x = nnx.jit(nnx.grad(loss_fn, argnums=(0, 1)))(layer_fq, x)
+
+    @jax.jit
+    def jit_expected_grads(cotangent):
+      return jax.vjp(lambda a, w: jax.lax.dot_general(a, w, (((1,), (0,)), ((), ()))), x, w_bf16)[1](cotangent)
+
+    jit_expected_grad_x, jit_expected_grad_w = jit_expected_grads(g)
+    np.testing.assert_array_equal(np.asarray(jit_grad_model.kernel[...]), np.asarray(jit_expected_grad_w))
+    np.testing.assert_array_equal(np.asarray(jit_grad_x), np.asarray(jit_expected_grad_x))
+
+  def test_serve_fp8_without_fake_quant_keeps_unquantized_dot_for_bf16_kernel(self):
+    in_dim, out_dim = 128, 64
+    rng = np.random.default_rng(29)
+    w_bf16 = jnp.asarray((rng.normal(size=(in_dim, out_dim)).astype(np.float32) * 0.05).astype(ml_dtypes.bfloat16))
+    x = jnp.asarray((rng.normal(size=(4, in_dim)).astype(np.float32) * 0.05).astype(ml_dtypes.bfloat16))
+    expected = jax.lax.dot_general(x, w_bf16, (((1,), (0,)), ((), ())))
+    # native_fp8_compute alone (ServeFp8WeightQuantization(fake_quant=False)) must not take the STE path.
+    out = linears._compute_dot_general_nnx(  # pylint: disable=protected-access
+        x,
+        w_bf16,
+        (1,),
+        (0,),
+        "default",
+        None,
+        False,
+        compute_dtype=jnp.bfloat16,
+        native_fp8_compute=True,
+        fp8_fake_quant=False,
+    )
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(expected))
+
   def test_quantize_dense_weight_per_channel_keeps_fractional_fp8_values(self):
     # Values below 0.5 after scaling must survive (no integer rounding before the FP8 cast).
     w = jnp.asarray([[448.0, 0.25], [0.3, -2.0], [-1.0, 1.75]], dtype=jnp.float32)
@@ -1048,6 +1128,9 @@ class FastNonMoeFp8DenseOptimizationsTest(unittest.TestCase):
     fp8_custom = types.SimpleNamespace(weight_dtype="float8_e4m3fn", unquantized_modules=["norm", "mtp_projection"])
     self.assertEqual(get_unquantized_modules(fp8_custom), ("norm", "mtp_projection"))
     self.assertFalse(is_module_unquantized(fp8_custom, "logits_dense"))
+    # The trainer's FP8 fake quantization keeps the same modules unquantized as an FP8 rollout.
+    fake_quant = types.SimpleNamespace(weight_dtype="bfloat16", unquantized_modules=[], fp8_dense_fake_quant=True)
+    self.assertEqual(get_unquantized_modules(fake_quant), DEFAULT_FP8_UNQUANTIZED_MODULES)
     # Without FP8, nothing is added (unless fp8=True is requested, as the WeightConverter does).
     bf16 = types.SimpleNamespace(weight_dtype="bfloat16", unquantized_modules=[])
     self.assertEqual(get_unquantized_modules(bf16), ())

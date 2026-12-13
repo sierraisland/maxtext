@@ -666,6 +666,21 @@ class Quantization(BaseModel):
           "FP8 checkpoint weights to per-channel after loading, which avoids sub-channel tiling in the FP8 matmul."
       ),
   )
+  fp8_kv_fake_quant: bool = Field(
+      False,
+      description=(
+          "Apply FP8 (float8_e4m3fn) straight-through fake quantization to attention K/V in train mode, matching a "
+          "rollout FP8 KV cache with unit k/v scales (k_scale = v_scale = 1.0, the vLLM default): K/V are clipped to "
+          "+-448 and cast, with no scaling. Not valid for a rollout that uses calibrated KV scales."
+      ),
+  )
+  fp8_dense_fake_quant: bool = Field(
+      False,
+      description=(
+          "Apply native FP8 (float8_e4m3fn) straight-through fake quantization to non-MoE DenseGeneral layers "
+          "in train mode to align with ServeFp8WeightQuantization on the rollout."
+      ),
+  )
   bwd_quantization_calibration_method: str = Field(
       "absmax",
       description="Quantization calibration method used for gradients.",
@@ -2979,6 +2994,14 @@ class Qwen3Next(BaseModel):
           "Context parallelism mode for Gated Delta Net: 'seq' shards the sequence with cross-rank state "
           "composition, 'head' transposes via all-to-all to shard key/value head groups across context ranks, "
           "and 'auto' selects automatically."
+      ),
+  )
+  gdn_float32_compute: bool = Field(
+      False,
+      description=(
+          "Train mode, jax (non-Tokamax) Gated Delta Net only: compute beta and the chunked delta rule (L2 norm, "
+          "query scaling, WY recurrence) in float32 instead of `dtype`, matching the HF reference and the "
+          "tpu_inference Pallas GDN kernel for trainer/rollout logprob parity. Uses more activation memory."
       ),
   )
   use_tokamax_gdn: bool = Field(
