@@ -817,6 +817,29 @@ def resolve_prefuse_moe_weights(config: Any, prefuse_moe_weights: Optional[bool]
   return os.environ.get("PREFUSE_MOE_WEIGHTS", "0").lower() in ("1", "true", "yes")
 
 
+def rollout_fuses_mlp_wi(config: Any, prefuse_moe_weights: Optional[bool] = None) -> bool:
+  """Whether the MaxText rollout fuses MlpBlock `wi_0`/`wi_1` into one `wi` after loading.
+
+  The single condition shared by the vLLM adapter (which fuses in place with `linears.fuse_model_mlp_wi`) and the
+  WeightConverter (which must emit the same layout, also when the trainer itself keeps `fused_mlp=False`).
+
+  Args:
+    config: The MaxText config (trainer or rollout).
+    prefuse_moe_weights: The resolved MoE prefuse flag; `config.prefuse_moe_weights` when None.
+
+  Returns:
+    True when `prefuse_moe_weights`, `fused_mlp`, `rollout_fused_mlp` or `FUSE_SHARED_EXPERT_WI=1` is set.
+  """
+  if prefuse_moe_weights is None:
+    prefuse_moe_weights = getattr(config, "prefuse_moe_weights", False)
+  return bool(
+      prefuse_moe_weights
+      or getattr(config, "fused_mlp", False)
+      or getattr(config, "rollout_fused_mlp", False)
+      or os.environ.get("FUSE_SHARED_EXPERT_WI", "0") == "1"
+  )
+
+
 def is_verify_weights_enabled() -> bool:
   """Returns whether weight verification / checksum validation is active."""
   return os.environ.get("VERIFY_WEIGHTS", "").lower() == "true"
