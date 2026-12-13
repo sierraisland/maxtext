@@ -5749,6 +5749,14 @@ class VLLM(BaseModel):
           "sync."
       ),
   )
+  rollout_fused_mlp: bool = Field(
+      False,
+      description=(
+          "The rollout model fuses MlpBlock wi_0/wi_1 into one wi (fused_mlp=true on the rollout) while the trainer "
+          "keeps them split: the trainer-side target-free WeightConverter then emits the fused wi (and, with "
+          "rollout_fp8_full, its kernel_scale)."
+      ),
+  )
   _default_rollout_moe_dtype = field_validator("rollout_moe_dtype", mode="before")(_moe_quant_dtype_or_bf16)
   kv_cache_buffer: int = Field(256, gt=0, description="Buffer for KV cache.")
   hbm_utilization_vllm: float = Field(0.72, gt=0.0, le=1.0, description="Target HBM utilization for vLLM.")

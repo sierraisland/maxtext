@@ -32,6 +32,7 @@ from maxtext.integration.vllm.convert_utils import (
     DEFAULT_TPU_NUM_LANES,
     compute_padded_moe_mlp_dim,
     get_moe_intermediate_size,
+    rollout_fuses_mlp_wi,
 )
 from maxtext.integration.vllm.hybrid_cache_utils import (
     gather_layer_kv_caches,
@@ -687,11 +688,7 @@ class MaxTextForCausalLM(nnx.Module):
         num_requant = linears.requantize_model_dense_fp8_to_per_channel(model)
         if num_requant > 0:
           max_logging.log(f"Requantized {num_requant} block-wise FP8 DenseGeneral layers to per-channel.")
-      if (
-          getattr(self.maxtext_config, "prefuse_moe_weights", False)
-          or getattr(self.maxtext_config, "fused_mlp", False)
-          or os.environ.get("FUSE_SHARED_EXPERT_WI", "0") == "1"
-      ):
+      if rollout_fuses_mlp_wi(self.maxtext_config):
         num_fused = linears.fuse_model_mlp_wi(model)
         if num_fused > 0:
           max_logging.log(f"Fused {num_fused} MlpBlock wi_0/wi_1 projections into 3D wi.")
