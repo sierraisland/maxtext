@@ -108,7 +108,7 @@ class OpsSchemaAndParityTest(unittest.TestCase):
     rng = np.random.default_rng(11)
     w0 = (rng.standard_normal((3, 5, 8)) * 3.0).astype(ml_dtypes.bfloat16)
     w1 = (rng.standard_normal((3, 5, 8)) * 0.5).astype(ml_dtypes.bfloat16)
-    # Include an all-zero channel to exercise the 1e-12 scale floor.
+    # Include an all-zero channel: its scale and codes are exactly 0.
     w0[:, :, 0] = 0
     op_pos = [{"quantize_fp8": {"channel_axis": 2, "fp8_dtype": "float8_e4m3fn", "input_dtype": "bfloat16"}}]
     op_neg = [{"quantize_fp8": {"channel_axis": -1, "batch_axes": [-3], "fp8_dtype": "float8_e4m3fn"}}]
